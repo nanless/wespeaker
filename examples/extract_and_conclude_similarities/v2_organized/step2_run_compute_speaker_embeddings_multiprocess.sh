@@ -11,7 +11,7 @@ SPEAKERS_DIR="/root/group-shared/voiceprint/data/speech/speaker_diarization/merg
 MIN_UTTERANCES=1
 NUM_PROCESSES=$(nproc)  # Use all available CPU cores
 CHUNK_SIZE=10
-SKIP_EXISTING=false
+SKIP_EXISTING=true
 # Exclude utterance embedding files whose basename starts with "voiceprint"
 EXCLUDE_VOICEPRINT_PREFIX=true
 # Exclude TTS clone audio files
