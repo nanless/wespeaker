@@ -47,3 +47,7 @@ whisper_hub
 
 
 *.log
+
+# v2_organized pipeline runtime (work symlinks + run logs)
+examples/extract_and_conclude_similarities/v2_organized/.work_new_datasets_*/
+examples/extract_and_conclude_similarities/v2_organized/logs/
