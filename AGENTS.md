@@ -102,7 +102,8 @@ model = load_model_local('/path/to/model_dir') # 兼容别名，等价于上一�
 model = load_model_pt('/path/to/model_dir')    # 只返回 nn.Module，可当第三方模型用
 
 model.set_device('cuda:0')
-model.set_window_type('hamming')               # 新增：'hamming' | 'povey' 等
+model.set_window_type('hamming')               # 新增，仅 Python API：'hamming' | 'povey' 等
+                                               # （campplus/eres2net 在 CLI 里被上游改成 'povey'）
 embedding = model.extract_embedding('audio.wav')   # torch.Tensor，未归一化
 score = model.compute_similarity('a.wav', 'b.wav') # float，范围 [0, 1]
 diar_result = model.diarize('meeting.wav')
@@ -127,19 +128,28 @@ diar_result = model.diarize('meeting.wav')
 
 ### 2. torchaudio 波形尺度与 fork 的 `* (1 << 15)` 补丁 ★
 
-这是本 fork 最容易踩的坑，务必理解：
+这是本 fork 最容易踩的坑，务必理解（结论经过上游同步时的逐版本核对）：
 
-- `kaldi.fbank()` **期望输入是 int16 幅度**（约 `[-32768, 32767]`）；它内部**不再**乘 `1 << 15`。
-- 上游代码用 `torchaudio.load(path, normalize=False)` 想拿 int16 幅度，但**torchaudio >= 2.x
-  已弃用并忽略 `normalize` 参数**，永远返回 `[-1, 1]` 浮点。
+- `kaldi.fbank()` **期望输入是 int16 幅度**（约 `[-32768, 32767]`）；它内部**没有**乘 `1 << 15`
+  （torchaudio 各版本 `compliance/kaldi.py` 均如此）。C++ runtime 同样是 int16 尺度
+  （`runtime/core/frontend/feature_pipeline.cc:52` 只做 `static_cast<float>`，不除 32768），
+  所以 Python 与 C++ 的约定一致。
+- `torchaudio.load(..., normalize=False)` 的语义**随版本变化**，这是坑的根源：
+  | torchaudio 版本 | 行为 |
+  |---|---|
+  | <= 2.8（含 README 推荐的 2.7.1） | `normalize=False` **生效**：整数 WAV 返回 **int16 dtype** 张量（int16 幅度）；**但 FLAC/MP3/float-WAV 始终解码成 `[-1, 1]`** |
+  | >= 2.9（TorchCodec 后端） | `normalize` 被**忽略并告警**，永远返回 `[-1, 1]` |
 - 因此本 fork 在 `compute_features()` 的 **fbank 分支**里加了
   `wavform = wavform * (1 << 15)`（`wespeaker/cli/speaker.py:89-98`，标注 `fork-patch`）。
+  它的实际作用是**混合格式尺度归一器**：对 flac/mp3/float-WAV 把 `[-1,1]` 抬到 int16 尺度；
+  对 int16-WAV（在 old torchaudio 下）则是"多乘一次"，但见下条。
 - **只加在 fbank 分支**：`w2vbert` / `tfmel` 等神经网络前端要的是 `[-1, 1]` 原始波形。
-- C++ runtime 也是 int16 尺度（`runtime/core/frontend/feature_pipeline.cc` 不做 `/32768`），
-  所以 Python 与 C++ 的尺度约定是**一致**的。
-- 因为 fbank 之后有 CMN（`cmn=True` 时减去时间均值），常数尺度会被抵消，
-  所以这个补丁在 `extract_embedding` 路径上数值几乎等价；真正有影响的是 `cmn=False`
-  的 diarization 子段路径。**不要删这一行**，除非你确认换了 torchaudio 版本。
+- 为什么多乘一次通常无害：fbank 是"线性滤波 + 取 log"，波形乘常数 g 会让每个 mel bin
+  的 log 值整体平移 `2·ln g`（`2·ln 32768 ≈ 20.79`），而 CMN（`cmn=True` 减去时间均值）
+  会精确抵消这个常数。所以 `extract_embedding` 路径数值上等价。
+  **唯一不等价的地方**：`kaldi.fbank` 对能量做 `max(x, 1.19e-7)` 下限截断（数字静音帧），
+  以及 `--diar_subseg_cmn False` 这类关闭 CMN 的路径。
+- **结论：不要删这一行**。它同时做到"保持 fork 历史计算"与"兼容 torchaudio>=2.9"。
 
 ### 3. checkpoint 加载使用 strict=False
 
@@ -225,7 +235,7 @@ C++ 代码与 Python 包完全独立，Python 代码变更不需要关注 C++ li
 | 训练 | `speed_perturb_mode: expanded`（1.0/0.9/1.1 三份展开） | `dataset/dataset.py`、`dataset/processor.py` |
 | 推理 | 不确定性提取/打分 | `wespeaker/bin/extract_uncertainty.py`、`score_uncertainty.py` |
 | 工具 | LoRA 合并 | `tools/merge_lora.py` |
-| CLI | `--window_type`、`--w2vbert2_mfa` | `wespeaker/cli/utils.py` |
+| CLI | `--w2vbert2_mfa`（注意：`window_type` 只有 Python API `Speaker.set_window_type()`，**没有** CLI 开关） | `wespeaker/cli/utils.py`、`wespeaker/cli/speaker.py` |
 | 路径 | 预训练模型目录可覆盖：`WESPEAKER_HOME` | `wespeaker/cli/hub.py` |
 
 VoxCeleb 复现配方在 `examples/voxceleb/v2/`：`run_u3xi.sh`、`run_w2v.sh`、
