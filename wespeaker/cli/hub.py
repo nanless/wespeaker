@@ -92,6 +92,7 @@ class Hub(object):
         "eres2net": "eres2net_cn_commom_200k.tar.gz",
         "vblinkp": "voxblink2_samresnet34.zip",
         "vblinkf": "voxblink2_samresnet34_ft.zip",
+        "w2vbert2_mfa": "voxceleb_voxblink2_w2v_bert2_lora_adapterMFA_lm.tar.gz",
     }
 
     def __init__(self) -> None:
@@ -103,7 +104,8 @@ class Hub(object):
             print("ERROR: Unsupported lang {} !!!".format(lang))
             sys.exit(1)
         model = Hub.Assets[lang]
-        model_dir = os.path.join(Path.home(), ".wespeaker", lang)
+        wespeaker_home = os.environ.get("WESPEAKER_HOME", Path.home() / ".wespeaker")
+        model_dir = os.path.join(wespeaker_home, lang)
         if not os.path.exists(model_dir):
             os.makedirs(model_dir)
         if set(["avg_model.pt", "config.yaml"]).issubset(

@@ -100,6 +100,11 @@ def train(config='conf/config.yaml', **kwargs):
         sample_num_per_epoch = configs['dataset_args']['sample_num_per_epoch']
     else:
         sample_num_per_epoch = len(train_utt_spk_list)
+        if (configs['data_type'] != 'feat'
+                and configs['dataset_args'].get('speed_perturb', False)
+                and configs['dataset_args'].get('speed_perturb_mode')
+                == 'expanded'):
+            sample_num_per_epoch *= 3
     epoch_iter = sample_num_per_epoch // world_size // batch_size
     if rank == 0:
         logger.info("<== Dataloaders ==>")
@@ -151,8 +156,11 @@ def train(config='conf/config.yaml', **kwargs):
         # Try to export the model by script, if fails, we should refine
         # the code to satisfy the script export requirements
         if frontend_type == 'fbank':
-            script_model = torch.jit.script(model)
-            script_model.save(os.path.join(model_dir, 'init.zip'))
+            try:
+                script_model = torch.jit.script(model)
+                script_model.save(os.path.join(model_dir, 'init.zip'))
+            except Exception as e:
+                logger.warning(f"Failed to save jit script: {e}")
 
     # If specify checkpoint, load some info from checkpoint.
     # For checkpoint, frontend, speaker model, and projection layer
@@ -176,7 +184,10 @@ def train(config='conf/config.yaml', **kwargs):
         logger.info("<== Loss ==>")
         logger.info("loss criterion is: " + configs['loss'])
 
-    configs['optimizer_args']['lr'] = configs['scheduler_args']['initial_lr']
+    if 'initial_lr' in configs['scheduler_args']:
+        configs['optimizer_args']['lr'] = (
+            configs['scheduler_args']['initial_lr']
+        )
     optimizer = getattr(torch.optim,
                         configs['optimizer'])(ddp_model.parameters(),
                                               **configs['optimizer_args'])

@@ -38,6 +38,9 @@ data
 raw_wav
 tensorboard
 **/*build*
+dist/
+*.egg-info/
+*.egg
 
 *.onnx
 external_tools
@@ -51,3 +54,6 @@ whisper_hub
 # v2_organized pipeline runtime (work symlinks + run logs)
 examples/extract_and_conclude_similarities/v2_organized/.work_new_datasets_*/
 examples/extract_and_conclude_similarities/v2_organized/logs/
+
+# AI/agent working notes (fork-local, not upstream)
+.ai/

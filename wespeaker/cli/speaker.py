@@ -39,21 +39,14 @@ class Speaker:
 
     def __init__(self, model_dir: str):
         set_seed()
-
-        config_path = os.path.join(model_dir, 'config.yaml')
-        model_path = os.path.join(model_dir, 'avg_model.pt')
-        with open(config_path, 'r') as fin:
-            configs = yaml.load(fin, Loader=yaml.FullLoader)
-        self.model = get_speaker_model(
-            configs['model'])(**configs['model_args'])
-        load_checkpoint(self.model, model_path)
-        self.model.eval()
+        self.model = load_model_pt(model_dir)
         self.vad = load_silero_vad()
         self.table = {}
         self.resample_rate = 16000
         self.apply_vad = False
         self.device = torch.device('cpu')
         self.wavform_norm = False
+        self.window_type = 'hamming'
 
         # diarization parmas
         self.diar_min_duration = 0.255
@@ -65,6 +58,9 @@ class Speaker:
 
     def set_wavform_norm(self, wavform_norm: bool):
         self.wavform_norm = wavform_norm
+
+    def set_window_type(self, window_type: str):
+        self.window_type = window_type
 
     def set_resample_rate(self, resample_rate: int):
         self.resample_rate = resample_rate
@@ -90,25 +86,31 @@ class Speaker:
         self.diar_batch_size = batch_size
         self.diar_subseg_cmn = subseg_cmn
 
-    def compute_fbank(self,
-                      wavform,
-                      sample_rate=16000,
-                      num_mel_bins=80,
-                      frame_length=25,
-                      frame_shift=10,
-                      cmn=True):
-        wavform = wavform * (1 << 15)
-        feat = kaldi.fbank(wavform,
-                           num_mel_bins=num_mel_bins,
-                           frame_length=frame_length,
-                           frame_shift=frame_shift,
-                           sample_frequency=sample_rate,
-                           window_type='hamming')
-        if cmn:
-            feat = feat - torch.mean(feat, 0)
+    def compute_features(self, wavform, sample_rate=16000, cmn=True):
+        if self.model.frontend_type == 'fbank':
+            # fork-patch: torchaudio>=2.x ignores the `normalize` argument of
+            # torchaudio.load and always returns float samples in [-1, 1],
+            # whereas kaldi.fbank expects the int16 amplitude scale. Rescale
+            # the waveform here -- fbank branch only, never for neural
+            # frontends -- to keep the fork's historical feature values.
+            wavform = wavform * (1 << 15)
+            feat = kaldi.fbank(wavform,
+                               num_mel_bins=80,
+                               frame_length=25,
+                               frame_shift=10,
+                               sample_frequency=sample_rate,
+                               window_type=self.window_type)  # [T, D]
+            if cmn:
+                feat = feat - torch.mean(feat, dim=0)
+            feat = feat.unsqueeze(0)  # [1, T, D]
+        else:
+            wavform_lens = torch.LongTensor([wavform.shape[1]]).repeat(
+                wavform.shape[0]).to(self.device)
+            with torch.no_grad():
+                feat, _ = self.model.frontend(wavform, wavform_lens)
         return feat
 
-    def extract_embedding_feats(self, fbanks, batch_size, subseg_cmn):
+    def extract_embedding_from_feats(self, fbanks, batch_size, subseg_cmn):
         fbanks_array = np.stack(fbanks)
         if subseg_cmn:
             fbanks_array = fbanks_array - np.mean(
@@ -160,12 +162,9 @@ class Speaker:
         if sample_rate != self.resample_rate:
             pcm = torchaudio.transforms.Resample(
                 orig_freq=sample_rate, new_freq=self.resample_rate)(pcm)
-        feats = self.compute_fbank(pcm,
-                                   sample_rate=self.resample_rate,
-                                   cmn=True)
-        feats = feats.unsqueeze(0)
-        feats = feats.to(self.device)
-
+        feats = self.compute_features(pcm,
+                                      sample_rate=self.resample_rate,
+                                      cmn=True)
         with torch.no_grad():
             outputs = self.model(feats)
             outputs = outputs[-1] if isinstance(outputs, tuple) else outputs
@@ -217,7 +216,8 @@ class Speaker:
         return result
 
     def diarize(self, audio_path: str, utt: str = "unk"):
-
+        assert self.model.frontend_type == 'fbank', \
+            "Diarization only supports fbank frontend"
         pcm, sample_rate = torchaudio.load(audio_path, normalize=False)
         # 1. vad
         wav = read_audio(audio_path)
@@ -237,11 +237,11 @@ class Speaker:
                 end_idx = int(end * sample_rate)
                 tmp_wavform = pcm[0, begin_idx:end_idx].unsqueeze(0).to(
                     torch.float)
-                fbank = self.compute_fbank(tmp_wavform,
-                                           sample_rate=sample_rate,
-                                           cmn=False)
+                fbank = self.compute_features(tmp_wavform,
+                                              sample_rate=sample_rate,
+                                              cmn=False)
                 tmp_subsegs, tmp_subseg_fbanks = subsegment(
-                    fbank=fbank,
+                    fbank=fbank.squeeze(0),
                     seg_id="{:08d}-{:08d}".format(int(begin * 1000),
                                                   int(end * 1000)),
                     window_fs=window_fs,
@@ -251,9 +251,9 @@ class Speaker:
                 subseg_fbanks.extend(tmp_subseg_fbanks)
 
         # 3. extract embedding
-        embeddings = self.extract_embedding_feats(subseg_fbanks,
-                                                  self.diar_batch_size,
-                                                  self.diar_subseg_cmn)
+        embeddings = self.extract_embedding_from_feats(subseg_fbanks,
+                                                       self.diar_batch_size,
+                                                       self.diar_subseg_cmn)
 
         # 4. cluster
         subseg2label = []
@@ -294,13 +294,61 @@ class Speaker:
                            float(end) - float(begin), label))
 
 
-def load_model(language: str) -> Speaker:
-    model_path = Hub.get_model(language)
-    return Speaker(model_path)
+def load_or_download(model_name_or_path: str):
+    if model_name_or_path in Hub.Assets:
+        model_dir = Hub.get_model(model_name_or_path)
+    else:
+        model_dir = model_name_or_path
+    return model_dir
 
 
-def load_model_local(model_dir: str) -> Speaker:
-    return Speaker(model_dir)
+def load_model(model_name_or_path: str) -> Speaker:
+    return Speaker(load_or_download(model_name_or_path))
+
+
+# fork-patch: upstream removed load_model_local() in favour of load_model(),
+# which accepts either a Hub asset name or a local directory. The fork's
+# pipeline scripts (and downstream user code) still import the old name, so we
+# keep it as an exact alias.
+load_model_local = load_model
+
+
+# Load the pytorch pt model which contains all the details.
+# And we can use the pt model as a third party pytorch nn.Module for training
+def load_model_pt(model_name_or_path: str):
+    """There are the following files in the `model_dir`:
+       - config.yaml: the model config file
+       - avg_model.pt: the pytorch model file
+    """
+    model_dir = load_or_download(model_name_or_path)
+    required_files = ['config.yaml', 'avg_model.pt']
+    for file in required_files:
+        if not os.path.exists(os.path.join(model_dir, file)):
+            raise FileNotFoundError(f"{file} not found in {model_dir}")
+    # Read config file
+    with open(os.path.join(model_dir, 'config.yaml'), 'r') as f:
+        config = yaml.load(f, Loader=yaml.FullLoader)
+    # load model
+    model = get_speaker_model(config['model'])(**config['model_args'])
+    frontend_type = 'fbank'
+    if 'dataset_args' in config and 'frontend' in config['dataset_args']:
+        frontend_type = config['dataset_args']['frontend']
+    print(config)
+    if frontend_type != 'fbank':
+        # fork-patch: imported lazily. `wespeaker.frontend` pulls s3prl /
+        # whisper / (optionally) transformers+peft at import time, which would
+        # otherwise make the plain fbank path fail on minimal environments.
+        from wespeaker.frontend import frontend_class_dict
+        frontend_args = frontend_type + "_args"
+        print('Initializing frontend model (this could take some time) ...')
+        frontend = frontend_class_dict[frontend_type](
+            **config['dataset_args'][frontend_args],
+            sample_rate=config['dataset_args']['resample_rate'])
+        model.add_module("frontend", frontend)
+    load_checkpoint(model, os.path.join(model_dir, 'avg_model.pt'))
+    model.eval()
+    model.frontend_type = frontend_type
+    return model
 
 
 def main():
@@ -309,17 +357,21 @@ def main():
         if args.campplus:
             model = load_model("campplus")
             model.set_wavform_norm(True)
+            model.set_window_type('povey')
         elif args.eres2net:
             model = load_model("eres2net")
             model.set_wavform_norm(True)
+            model.set_window_type('povey')
         elif args.vblinkp:
             model = load_model("vblinkp")
         elif args.vblinkf:
             model = load_model("vblinkf")
+        elif args.w2vbert2_mfa:
+            model = load_model("w2vbert2_mfa")
         else:
             model = load_model(args.language)
     else:
-        model = load_model_local(args.pretrain)
+        model = load_model(args.pretrain)
     model.set_resample_rate(args.resample_rate)
     model.set_vad(args.vad)
     model.set_device(args.device)

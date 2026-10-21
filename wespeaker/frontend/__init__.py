@@ -15,8 +15,21 @@
 
 from .s3prl import S3prlFrontend
 from .whisper_encoder import whisper_encoder
+from .tfmel import TFMelFrontend
 
 frontend_class_dict = {
     'fbank': None,
     's3prl': S3prlFrontend,
-    'whisper_encoder': whisper_encoder}
+    'whisper_encoder': whisper_encoder,
+    'tfmel': TFMelFrontend,
+}
+
+# fork-patch: the w2vbert frontend requires the optional `transformers` and
+# `peft` stack. Import it defensively so that fbank-only deployments (the
+# fork's whole similarity pipeline) keep importing this package without the
+# new heavy dependencies installed.
+try:
+    from .w2vbert import W2VBertFrontend
+    frontend_class_dict['w2vbert'] = W2VBertFrontend
+except ImportError:  # pragma: no cover - optional dependency
+    pass

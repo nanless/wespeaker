@@ -34,6 +34,13 @@ def get_projection(conf):
                                       scale=conf['scale'],
                                       margin=0.0,
                                       easy_margin=conf['easy_margin'])
+    elif conf['project_type'] == 'arc_margin_uncertainty':
+        projection = ArcMarginProduct_uncertainty(
+            conf['embed_dim'],
+            conf['num_class'],
+            scale=conf['scale'],
+            margin=0.0,
+            easy_margin=conf['easy_margin'])
     elif conf['project_type'] == 'arc_margin_intertopk_subcenter':
         projection = ArcMarginProduct_intertopk_subcenter(
             conf['embed_dim'],
@@ -49,6 +56,12 @@ def get_projection(conf):
         projection = SphereProduct(conf['embed_dim'],
                                    conf['num_class'],
                                    margin=4)
+    elif conf['project_type'] == 'ham_margin':
+        projection = HyperbolicAMSoftmax(conf['embed_dim'],
+                                         conf['num_class'],
+                                         scale=conf['scale'],
+                                         margin=0.0,
+                                         curvature=conf.get('curvature', 1.0))
     elif conf['project_type'] == 'sphereface2':
         projection = SphereFace2(conf['embed_dim'],
                                  conf['num_class'],
@@ -228,6 +241,105 @@ class ArcMarginProduct(nn.Module):
         one_hot = input.new_zeros(cosine.size())
         one_hot.scatter_(1, label.view(-1, 1).long(), 1)
         output = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+        output *= self.scale
+
+        return output
+
+    def extra_repr(self):
+        return '''in_features={}, out_features={}, scale={},
+                  margin={}, easy_margin={}'''.format(self.in_features,
+                                                      self.out_features,
+                                                      self.scale, self.margin,
+                                                      self.easy_margin)
+
+
+class ArcMarginProduct_uncertainty(nn.Module):
+    r"""Implement of large margin arc distance with uncertainty scaling:
+        Reference:
+            U^3-xi: Pushing the Boundaries of Speaker Recognition by
+            Incorporating Uncertainty. https://arxiv.org/abs/2601.15719
+        Args:
+            in_features: size of each input sample
+            out_features: size of each output sample
+            scale: norm of input feature
+            margin: margin
+            cos(theta + margin)
+
+        Compared to :class:`ArcMarginProduct`, ``forward`` also takes the
+        diagonal embedding covariance and rescales the logits by an
+        uncertainty-aware factor, so that unreliable (high variance)
+        samples contribute a smaller softmax scale.
+        """
+
+    def __init__(self,
+                 in_features,
+                 out_features,
+                 scale=32.0,
+                 margin=0.2,
+                 easy_margin=False):
+        super(ArcMarginProduct_uncertainty, self).__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.scale = scale
+        self.margin = margin
+        self.weight = nn.Parameter(torch.FloatTensor(out_features,
+                                                     in_features))
+        nn.init.xavier_uniform_(self.weight)
+
+        self.easy_margin = easy_margin
+        self.cos_m = math.cos(margin)
+        self.sin_m = math.sin(margin)
+        self.th = math.cos(math.pi - margin)
+        self.mm = math.sin(math.pi - margin) * margin
+        self.mmm = 1.0 + math.cos(
+            math.pi - margin)  # this can make the output more continuous
+        self.m = self.margin
+
+    def update(self, margin=0.2):
+        self.margin = margin
+        self.cos_m = math.cos(margin)
+        self.sin_m = math.sin(margin)
+        self.th = math.cos(math.pi - margin)
+        self.mm = math.sin(math.pi - margin) * margin
+        self.m = self.margin
+        self.mmm = 1.0 + math.cos(math.pi - margin)
+
+    def forward(self, input, covariance, label):
+        cosine = F.linear(F.normalize(input), F.normalize(self.weight))
+        sine = torch.sqrt(1.0 - torch.pow(cosine, 2))
+        phi = cosine * self.cos_m - sine * self.sin_m
+        if self.easy_margin:
+            phi = torch.where(cosine > 0, phi, cosine)
+        else:
+            phi = torch.where(cosine > self.th, phi, cosine - self.mmm)
+
+        # Margin between the target class and the closest non-target class.
+        # Gradient is not propagated through the uncertainty scaling term.
+        with torch.no_grad():
+            target_cos = cosine[torch.arange(cosine.size(0),
+                                             device=cosine.device),
+                                label].unsqueeze(1)
+            cosine_without_target = cosine.masked_fill(
+                F.one_hot(label, num_classes=cosine.size(1)).to(torch.bool),
+                float('-inf'))
+            max_non_target_cos, _ = cosine_without_target.max(dim=1,
+                                                              keepdim=True)
+            cosine_gap = target_cos - max_non_target_cos
+
+        one_hot = input.new_zeros(cosine.size())
+        one_hot.scatter_(1, label.view(-1, 1).long(), 1)
+        output = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+
+        # Uncertainty scaling: (x^T x) / (x^T (cov + Lambda) x)
+        eps = 1e-6
+        Lambda = -cosine_gap + 0.5
+        numerator = torch.sum(input * input, dim=1, keepdim=True)
+        denominator = torch.sum(
+            input * (covariance + Lambda + eps) * input + eps,
+            dim=1, keepdim=True)
+        uncertainty_scale = (numerator / denominator) ** 0.5
+        output *= uncertainty_scale
+
         output *= self.scale
 
         return output
@@ -466,6 +578,88 @@ class SphereProduct(nn.Module):
             + 'in_features=' + str(self.in_features) \
             + ', out_features=' + str(self.out_features) \
             + ', margin=' + str(self.margin) + ')'
+
+
+class HyperbolicAMSoftmax(nn.Module):
+    r"""Implement of Hyperbolic Additive Margin Softmax
+        for speaker verification:
+        Reference:
+            Hyperbolic Additive Margin Softmax with Hierarchical Information
+            for Speaker Verification
+            https://arxiv.org/abs/2601.19709
+        Args:
+            in_features: size of each input sample (embedding dim)
+            out_features: size of each output sample (num speakers)
+            scale: scale factor for logits (s)
+            margin: additive margin on hyperbolic distance (m)
+            curvature: curvature of the Poincare ball (c)
+    """
+
+    def __init__(self,
+                 in_features,
+                 out_features,
+                 scale=30.0,
+                 margin=0.2,
+                 curvature=1.0):
+        super(HyperbolicAMSoftmax, self).__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.scale = scale
+        self.margin = margin
+        self.curvature = curvature
+
+        # Class centers in hyperbolic space, small init to stay near origin
+        self.weight = nn.Parameter(torch.randn(out_features, in_features) * 1e-3)
+
+    def update(self, margin=0.2):
+        self.margin = margin
+
+    def proj_to_ball(self, x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+        """Project embeddings onto the Poincare ball with curvature c."""
+        norm = torch.norm(x, dim=-1, keepdim=True).clamp(min=eps)
+        max_norm = (1.0 - eps) / (self.curvature ** 0.5)
+        scale = torch.clamp(max_norm / norm, max=1.0)
+        return x * scale
+
+    def poincare_distance(self, x: torch.Tensor, y: torch.Tensor,
+                          eps: float = 1e-5) -> torch.Tensor:
+        """Compute Poincare distance between points on the ball."""
+        x_norm = torch.norm(x, dim=-1, keepdim=True).clamp(max=1 - eps)
+        y_norm = torch.norm(y, dim=-1, keepdim=True).clamp(max=1 - eps)
+        diff = x - y
+        diff_norm = torch.norm(diff, dim=-1, keepdim=True)
+
+        num = 2 * diff_norm.pow(2)
+        denom = (1 - x_norm.pow(2)) * (1 - y_norm.pow(2))
+        # Clamp to ensure argument >= 1 for acosh stability
+        return torch.acosh((1 + num / denom.clamp_min(eps)).clamp(min=1.0 + eps))
+
+    def forward(self, input, label):
+        # Project embeddings and class centers to Poincare ball
+        x_hyp = self.proj_to_ball(input)
+        w_hyp = self.proj_to_ball(self.weight)
+
+        # Compute pairwise Poincare distances: (B, out_features)
+        B, D = x_hyp.shape
+        C = w_hyp.shape[0]
+        x_exp = x_hyp.unsqueeze(1).expand(B, C, D)
+        w_exp = w_hyp.unsqueeze(0).expand(B, C, D)
+        dist = self.poincare_distance(x_exp, w_exp).squeeze(-1)
+
+        # Add margin to correct class distances
+        margin = torch.zeros_like(dist)
+        margin.scatter_(1, label.view(-1, 1), self.margin)
+        dist_m = dist + margin
+
+        # Convert distance to logits (smaller distance = higher logit)
+        output = -self.scale * dist_m
+        return output
+
+    def extra_repr(self):
+        return ('in_features={}, out_features={}, scale={}, '
+                'margin={}, curvature={}'.format(
+                    self.in_features, self.out_features, self.scale,
+                    self.margin, self.curvature))
 
 
 class Linear(nn.Module):
