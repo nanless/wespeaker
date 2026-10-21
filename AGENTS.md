@@ -242,9 +242,9 @@ VoxCeleb 复现配方在 `examples/voxceleb/v2/`：`run_u3xi.sh`、`run_w2v.sh`�
 |---|------|------|------|
 | P1a | `wespeaker/cli/speaker.py` `compute_features()` fbank 分支 | `wavform = wavform * (1 << 15)` | torchaudio>=2.x 忽略 `normalize` 参数（见「注意事项 2」） |
 | P1b | `wespeaker/cli/speaker.py` 末尾 | `load_model_local = load_model` | 上游删除了该函数，fork 有 7 个脚本依赖它 |
-| P1c | `wespeaker/cli/speaker.py` `load_model_pt()` 内 | 把 `from wespeaker.frontend import frontend_class_dict` 改为**函数内惰性 import** | 上游把该 import 提到模块级，而 `frontend/__init__` 导入了 `w2vbert`（需要 transformers+peft），会让纯 fbank 环境直接 `ModuleNotFoundError` |
+| P1c | `wespeaker/cli/speaker.py` `load_model_pt()` 内 | 把 `from wespeaker.frontend import frontend_class_dict` 改为**函数内惰性 import** | 上游把该 import 提到模块级；配合 P2 一起保证 fbank 路径不因可选前端缺失而失败 |
 | P1d | `wespeaker/__init__.py` | 追加导出 `load_model_local` | 兼容旧文档/外部脚本 |
-| P2 | `wespeaker/frontend/__init__.py` | `w2vbert` 用 `try/except ImportError` 守卫后再注册 | 避免新增可选重依赖打断 fbank 路径 |
+| P2 | `wespeaker/frontend/__init__.py` | `s3prl` / `whisper_encoder` / `w2vbert` 三个可选前端都用 `try/except ImportError` 守卫后再注册（`fbank`/`tfmel` 保持硬依赖） | 该模块会被 `speaker_model.py` → `redimnet2.py` → `wespeaker.frontend.tfmel` **间接导入**，也就是所有入口都会 import 它；上游无条件 import 三个重依赖前端（s3prl / openai-whisper / transformers+peft），会让纯 fbank 环境直接 `ModuleNotFoundError` |
 
 其余 fork 专有内容（上游没有、也不会冲突）：
 `examples/extract_and_conclude_similarities/**`、`examples/split_sequential_speakers_3/**`、

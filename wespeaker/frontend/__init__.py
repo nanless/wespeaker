@@ -12,22 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# fork-patch: every frontend below the fbank one pulls a heavy optional
+# dependency stack (s3prl, openai-whisper, transformers+peft). This module is
+# imported indirectly by `wespeaker.models.speaker_model` (via
+# `redimnet2 -> wespeaker.frontend.tfmel`), i.e. by *every* entry point. Register
+# each optional frontend only when its dependency stack is importable, so that
+# the plain fbank path (the fork's whole similarity pipeline) keeps working on
+# minimal environments. Upstream imports all of them unconditionally.
 
-from .s3prl import S3prlFrontend
-from .whisper_encoder import whisper_encoder
 from .tfmel import TFMelFrontend
 
 frontend_class_dict = {
     'fbank': None,
-    's3prl': S3prlFrontend,
-    'whisper_encoder': whisper_encoder,
     'tfmel': TFMelFrontend,
 }
 
-# fork-patch: the w2vbert frontend requires the optional `transformers` and
-# `peft` stack. Import it defensively so that fbank-only deployments (the
-# fork's whole similarity pipeline) keep importing this package without the
-# new heavy dependencies installed.
+try:
+    from .s3prl import S3prlFrontend
+    frontend_class_dict['s3prl'] = S3prlFrontend
+except ImportError:  # pragma: no cover - optional dependency
+    pass
+
+try:
+    from .whisper_encoder import whisper_encoder
+    frontend_class_dict['whisper_encoder'] = whisper_encoder
+except ImportError:  # pragma: no cover - optional dependency
+    pass
+
 try:
     from .w2vbert import W2VBertFrontend
     frontend_class_dict['w2vbert'] = W2VBertFrontend
