@@ -3,12 +3,15 @@
 > 本文件是 **fork 专有**（上游 `wenet-e2e/wespeaker` 没有此文件）。
 > 最近一次上游同步：2026-10-21，把 `1d4164b..9fecd6c`（23 个上游提交）合入，
 > 同时保留本 fork 的 15 个本地提交。详见 `.ai/sync-report.md`（不纳入版本库）。
+> 
+> **专属 conda 环境 `wespeaker` 已建好**（Python 3.9 + torch 2.7.1+cu126，2×A800 可用）。
+> 所有命令请在**该环境里**执行，不要用 base / `3dspeaker` / 系统 python3。见「专属 Conda 环境」一节。
 
 ## 项目概述
 
 WeSpeaker 是一个**说话人嵌入（Speaker Embedding）学习**的研究与生产工具包，主要用于**说话人验证（Speaker Verification）**和**说话人日志（Speaker Diarization）**。由 WeNet 团队维护（GitHub: wenet-e2e/wespeaker），Apache 2.0 协议。
 
-- **语言要求**: Python 3.8+
+- **语言要求**: Python 3.8+（本仓库的**专属 conda 环境**用 Python 3.9，见下节）
 - **核心依赖**: PyTorch >= 2.0.0, torchaudio >= 2.0.0（在 `setup.py` 里，**不在** `requirements.txt` 里）
 - **上游推荐版本**: torch 2.7.1 + torchaudio 2.7.1（见 README「Install for development」）
 - **聚类依赖**: `hdbscan>=0.8.40`、`umap-learn==0.5.6`（上游已把 hdbscan 从 `==0.8.37` 放宽到 `>=0.8.40`；
@@ -21,13 +24,111 @@ WeSpeaker 是一个**说话人嵌入（Speaker Embedding）学习**的研究与�
 
 ---
 
-## 安装（开发模式）— 两步必须按顺序执行
+## 专属 Conda 环境（唯一）— 所有操作都在这里跑 ★
+
+本仓库有**专属 conda 环境 `wespeaker`**。**所有开发 / 训练 / 推理 / pipeline 命令都必须在这个
+环境里执行**；不要用 `base`，不要用 `3dspeaker`（那是 3D-Speaker 项目的环境），也不要用系统
+`python3`（系统 python 是 3.8.10，**没有 torch**）。
+
+| 项 | 值 |
+|---|---|
+| conda 安装 | `/root/miniforge3`（miniforge，conda 25.5.1） |
+| 环境名 | `wespeaker` |
+| 环境路径 | `/root/miniforge3/envs/wespeaker` |
+| Python | 3.9.25 |
+| torch / torchaudio | **2.7.1+cu126**（与上游 README 推荐版本一致） |
+| GPU | 2 × NVIDIA A800-SXM4-80GB，`torch.cuda.is_available() == True`（已验证） |
+| 安装形态 | `pip install -r requirements.txt` + 3 类 fork 额外依赖 + **editable 安装本仓库** |
+
+### 激活（交互式 shell）
+
+```bash
+source /root/miniforge3/etc/profile.d/conda.sh   # 非交互 shell 里必须先 source 这一句
+conda activate wespeaker
+python -V        # 期望 Python 3.9.25
+```
+
+> `conda` 默认不在 PATH 上，所以必须显式 `source .../conda.sh`。
+
+### 非交互式调用（脚本 / CI / agent 里最稳，不依赖 activate）
+
+```bash
+/root/miniforge3/envs/wespeaker/bin/python  ...
+/root/miniforge3/envs/wespeaker/bin/pip     ...
+/root/miniforge3/envs/wespeaker/bin/wespeaker --task embedding --audio_file a.wav
+/root/miniforge3/envs/wespeaker/bin/pytest  ...   # 若以后引入测试
+```
+
+### 环境自检（3 秒）
+
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.device_count())"
+python -c "import wespeaker; print(wespeaker.__file__); print(wespeaker.load_model_local)"
+wespeaker --help | head -3          # CLI 入口（editable 安装，改代码立即生效）
+```
+
+### 规则（重要）
+
+1. **装包一律用 `pip`，不要用 `conda install`** —— 否则可能把 pip 装的 torch 换成 conda 版本，
+   整个环境会坏。确需 conda 包时先 `conda list` 看清影响。
+2. 本项目 `requirements.txt` 钉死了 `numpy==1.22.4` / `scipy==1.10.0` / `matplotlib==3.5.1`。
+   装新包时如果 pip 要升级 numpy/scipy，请加约束（否则 `librosa`/`pandas` 会把 numpy 抬到 2.x）：
+   ```bash
+   pip install "numpy==1.22.4" "scipy==1.10.0" <你要装的包>
+   ```
+   例如装 `librosa/seaborn` 时用：`pip install "numpy==1.22.4" "scipy==1.10.0" "pandas==2.1.4" librosa seaborn`
+3. 环境里的 `wespeaker` 是 **editable 安装**（`pip install -e . --no-deps`），
+   `import wespeaker` 直接指向本仓库源码，**改完代码不用重装**。
+4. `s3prl` 导入较慢（约 5–15 s）且会打印 `ESPnet is not installed ...`、`set_audio_backend is
+   deprecated` 之类告警，属正常现象；因为 `frontend` 包会被所有入口间接导入（见 `P2`），
+   所以 `wespeaker --help` 也会有几秒延迟。
+5. 没有 GPU 时在 CLI 上加 `--device cpu`；pipeline 脚本用 `--gpus 0` 之类的参数。
+
+### 从零重建（换机器 / 环境被删时）
+
+```bash
+source /root/miniforge3/etc/profile.d/conda.sh
+conda create -n wespeaker python=3.9 -y
+conda activate wespeaker
+
+# ① 先装 torch（torch/torchaudio 不在 requirements.txt 里）
+pip install torch==2.7.1 torchaudio==2.7.1          # 会带 CUDA 12.6 运行时库
+
+# ② 项目依赖（严格按 pin）
+pip install -r requirements.txt
+pip install --no-build-isolation torchnet==0.0.4    # 上游把 torchnet 移出了 requirements
+
+# ③ fork pipeline 额外的依赖（不在 requirements.txt 里，注意带上 numpy/scipy/pandas 约束）
+pip install "numpy==1.22.4" "scipy==1.10.0" "pandas==2.1.4" \
+    librosa fastcluster seaborn ten-vad
+
+# ④ editable 安装本仓库（--no-deps：依赖已在 ①②③ 装好）
+pip install --no-deps -e .
+
+# ⑤ 开发钩子
+pre-commit install
+```
+
+> 完整版本快照（`pip freeze`）见 `.ai/env.md`。当前环境已验证：
+> `import wespeaker` 通过、`wespeaker --task embedding` 端到端出 256 维 embedding、
+> 与同步前代码的 embedding **逐位相同**（见 `.ai/sync-report.md` §6）。
+
+---
+
+## 安装（开发模式）
+
+> **专属环境 `wespeaker` 已经建好，日常不需要重装**；只有换机器/环境损坏时才执行下面的
+> 「从零重建」（已移到上一节）。日常只需：
+>
+> ```bash
+> source /root/miniforge3/etc/profile.d/conda.sh && conda activate wespeaker
+> ```
+
+如需在**别的机器**上复刻，等价于：
 
 ```bash
 # 步骤 1：先安装 PyTorch（torch/torchaudio 不在 requirements.txt 里）
-pip install torch==2.7.1 torchaudio==2.7.1 \
-    --index-url https://download.pytorch.org/whl/cu118   # CUDA 11.x
-# 或 --index-url https://download.pytorch.org/whl/cu128   # CUDA 12.x
+pip install torch==2.7.1 torchaudio==2.7.1
 conda install -c conda-forge sox                          # speed perturb 需要
 
 # 步骤 2：再安装其余依赖
@@ -280,7 +381,7 @@ git checkout --theirs -- wespeaker/cli/speaker.py
 
 ## 开发命令
 
-### 代码格式化/Lint
+### 代码格式化/Lint（在 `wespeaker` 环境里执行）
 
 ```bash
 yapf --recursive -i wespeaker/   # Python 格式化（yapf v0.32.0）
@@ -296,13 +397,14 @@ cd runtime/mnn && mkdir build && cd build && cmake .. && make
 cd docs && pip install -r requirements.txt && make html
 ```
 
-### 同步后的冒烟自检（本机无 torch 时只能跑前两条）
+### 冒烟自检（在 `wespeaker` 环境里执行）
 
 ```bash
-python3 -m compileall -q wespeaker examples          # 语法（py3.8 兼容）
+python -m compileall -q wespeaker examples           # 语法
 git grep -n "^<<<<<<<\|^=======$\|^>>>>>>>"           # 无冲突残留
-python3 -c "import wespeaker; print(wespeaker.load_model_local)"
-wespeaker --task embedding --audio_file test.wav     # 需 GPU 环境
+python -c "import wespeaker; print(wespeaker.load_model_local)"
+wespeaker --task embedding --pretrain /path/to/model_dir \
+    --audio_file test.wav --output_file /tmp/emb.txt --device cuda:0
 ```
 
 ---
