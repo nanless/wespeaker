@@ -56,7 +56,7 @@ wespeaker/               # 核心 Python 包
     speaker.py           # Speaker 类（extract_embedding, compute_similarity, diarize, register, recognize）
     hub.py               # 预训练模型下载（7 个模型：chinese, english, campplus, eres2net,
                          #   vblinkp, vblinkf, w2vbert2_mfa）
-    utils.py             # 命令行参数解析（含 --window_type / --w2vbert2_mfa）
+    utils.py             # 命令行参数解析（含 --w2vbert2_mfa；window_type 只有 Python API）
   models/                # 15 个模型家族的路由（见 speaker_model.py:32-63）
     speaker_model.py     # 模型工厂路由器（根据 config.yaml 中 model 名字按前缀路由）
   bin/                   # 训练/推理/导出脚本（train.py, extract.py, export_onnx.py, ...）
@@ -250,7 +250,7 @@ VoxCeleb 复现配方在 `examples/voxceleb/v2/`：`run_u3xi.sh`、`run_w2v.sh`�
 
 | # | 文件 | 改动 | 原因 |
 |---|------|------|------|
-| P1a | `wespeaker/cli/speaker.py` `compute_features()` fbank 分支 | `wavform = wavform * (1 << 15)` | torchaudio>=2.x 忽略 `normalize` 参数（见「注意事项 2」） |
+| P1a | `wespeaker/cli/speaker.py` `compute_features()` fbank 分支 | `wavform = wavform * (1 << 15)` | 保留 fork 合并前的计算；兼容 torchaudio>=2.9（忽略 `normalize`）与 FLAC/MP3/float-WAV（恒 `[-1,1]`）。见「注意事项 2」 |
 | P1b | `wespeaker/cli/speaker.py` 末尾 | `load_model_local = load_model` | 上游删除了该函数，fork 有 7 个脚本依赖它 |
 | P1c | `wespeaker/cli/speaker.py` `load_model_pt()` 内 | 把 `from wespeaker.frontend import frontend_class_dict` 改为**函数内惰性 import** | 上游把该 import 提到模块级；配合 P2 一起保证 fbank 路径不因可选前端缺失而失败 |
 | P1d | `wespeaker/__init__.py` | 追加导出 `load_model_local` | 兼容旧文档/外部脚本 |
