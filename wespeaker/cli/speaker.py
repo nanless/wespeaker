@@ -88,11 +88,12 @@ class Speaker:
 
     def compute_features(self, wavform, sample_rate=16000, cmn=True):
         if self.model.frontend_type == 'fbank':
-            # fork-patch: torchaudio>=2.x ignores the `normalize` argument of
-            # torchaudio.load and always returns float samples in [-1, 1],
-            # whereas kaldi.fbank expects the int16 amplitude scale. Rescale
-            # the waveform here -- fbank branch only, never for neural
-            # frontends -- to keep the fork's historical feature values.
+            # fork-patch: keep the pre-merge fork computation. kaldi.fbank
+            # expects 16-bit PCM amplitude. This also restores the scale on
+            # torchaudio>=2.9, where normalize=False is ignored (always
+            # [-1, 1]), and normalises FLAC/MP3/float-WAV inputs, which always
+            # decode to [-1, 1] regardless of `normalize`. For cmn=True the
+            # resulting 2*ln(2**15) log offset is cancelled by CMN anyway.
             wavform = wavform * (1 << 15)
             feat = kaldi.fbank(wavform,
                                num_mel_bins=80,
@@ -339,6 +340,14 @@ def load_model_pt(model_name_or_path: str):
         # whisper / (optionally) transformers+peft at import time, which would
         # otherwise make the plain fbank path fail on minimal environments.
         from wespeaker.frontend import frontend_class_dict
+        if frontend_type not in frontend_class_dict:
+            # fork-patch: optional frontends are only registered when their
+            # dependency stack is importable (see frontend/__init__.py), so
+            # turn the missing dict key into an actionable error.
+            raise ImportError(
+                "frontend '{}' is unavailable because its optional "
+                "dependencies are not installed; see requirements.txt".format(
+                    frontend_type))
         frontend_args = frontend_type + "_args"
         print('Initializing frontend model (this could take some time) ...')
         frontend = frontend_class_dict[frontend_type](
